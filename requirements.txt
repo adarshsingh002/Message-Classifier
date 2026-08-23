@@ -1,0 +1,8 @@
+pandas
+pydantic
+pillow
+pytesseract
+openai-whisper
+scikit-learn
+google-genai
+python-dotenv

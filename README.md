@@ -1,130 +1,149 @@
-# HackerRank Orchestrate
+# Multimodal Message Notification Router
 
-Starter repository for the **HackerRank Orchestrate** 24-hour hackathon.
+[![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python&logoColor=white)](https://www.python.org/)
+[![Google Gemini](https://img.shields.io/badge/Model-Gemini-orange?logo=google&logoColor=white)](https://deepmind.google/technologies/gemini/)
+[![Media](https://img.shields.io/badge/Media-Whisper%20%26%20Tesseract-green)](#)
 
-## Message Notification Router
-
-Build an AI-powered system for WhatsApp that decides which messages deserve immediate attention, which should wait, and which should be muted.
-
-The system must reason over multimodal messages, including text messages, image posters/screenshots, and voice notes.
-
-WhatsApp is noisy. A user can receive family chats, society notices, school updates, co-worker messages, business account promotions, image posters, voice notes, and scams in the same message stream. Treating every message the same creates two bad outcomes: important messages get missed, and unwanted or risky messages interrupt the user.
-
-Read [`problem_statement.md`](./problem_statement.md) for the full task spec, input/output schema, allowed values, and submission format.
+This codebase implements an AI-powered filtering and routing pipeline built for the HackerRank Orchestrate hackathon. It evaluates multimodal messages—including text, image posters/screenshots, and voice notes—and classifies them into three routing actions: `notify`, `digest`, or `mute`.
 
 ---
 
-## Repository Layout
+## 1. System Architecture
 
-```text
-.
-├── AGENTS.md                         # Rules for AI coding tools + transcript logging
-├── problem_statement.md              # Full challenge statement
-├── README.md                         # You are here
-└── dataset/
-    ├── messages.csv                  # Messages to route
-    ├── output.csv                    # Blank submission template
-    ├── sample_messages.csv           # Solved examples
-    ├── users.csv                     # User notification behavior
-    ├── groups.csv                    # Group metadata
-    ├── group_members.csv             # User-group relationships
-    ├── business_accounts.csv         # Business sender metadata
-    ├── user_business_history.csv     # User-business history
-    ├── message_history.csv           # Historical messages
-    ├── message_events.csv            # User reactions to historical messages
-    ├── images.csv                    # Image IDs and media file paths
-    ├── voice_notes.csv               # Voice note IDs and media file paths
-    ├── daily_notification_summary.csv
-    └── media/
-        ├── images/
-        └── audio/
+The router uses a modular pipeline: multimodal extraction (OCR/Whisper with caching), hybrid retrieval-augmented generation (RAG) context searching (Dense Gemini Embeddings + Lexical TF-IDF fallback), and a layered decision engine (Gemini Flash structured JSON + deterministic fallback heuristics).
+
+### Routing Logic Decision Flow
+
+```mermaid
+graph TD
+    Start([Receive Message]) --> DL[Enrich Message Text using MultimodalExtractor]
+    DL --> RAG[Retrieve Historical RAG Evidence]
+    RAG --> CheckLLM{Is Gemini LLM Configured?}
+    
+    %% LLM Path
+    CheckLLM -- Yes --> LLM[Build Structured Prompt with User Flags & RAG Evidence]
+    LLM --> Gemini[Query Gemini 3.1 Flash Lite using Pydantic Validation]
+    Gemini --> LLMOk{Does LLM Call Succeed?}
+    LLMOk -- Yes --> OutputLLM[Format LLM Routing Decision]
+    
+    %% Heuristics Path
+    CheckLLM -- No --> Heuristics[Run Heuristic Fallback Engine]
+    LLMOk -- No --> Heuristics
+    
+    Heuristics --> OTP{Is OTP / Verification Code Pattern?}
+    OTP -- Yes --> SetNotify1[Action: notify / Type: otp or security_alert]
+    OTP -- No --> Security{Is Account Security Alert?}
+    Security -- Yes --> SetNotify2[Action: notify / Type: security_alert]
+    Security -- No --> GroupMention{Is User @mentioned in Group?}
+    GroupMention -- Yes --> SetNotify3[Action: notify / Type: group_mention]
+    GroupMention -- No --> RAGCheck{Is Similar Historical Message Found?}
+    
+    RAGCheck -- Yes --> RAGSpam{Was Historical Message Muted/Reported?}
+    RAGSpam -- Yes --> SetMute1[Action: mute / Type: spam]
+    RAGSpam -- No --> RAGReplied{Did User Reply to Historical Message?}
+    RAGReplied -- Yes --> SetNotify4[Action: notify / Type: personal_direct]
+    RAGReplied -- No --> BusinessCheck
+    RAGCheck -- No --> BusinessCheck
+    
+    BusinessCheck{Is Business Chat & Promotions Muted/Opted-out?}
+    BusinessCheck -- Yes --> SetMute2[Action: mute / Type: marketing]
+    BusinessCheck -- No --> GroupMute{Is Group Chat & Group Muted?}
+    GroupMute -- Yes --> SetMute3[Action: mute / Type: group_chat]
+    GroupMute -- No --> ConvType{Check Conversation Type}
+    
+    ConvType -- Personal --> SetNotify5[Action: notify / Type: personal_direct]
+    ConvType -- Group --> SetDigest1[Action: digest / Type: group_chat]
+    ConvType -- Business/System --> SetDigest2[Action: digest / Type: other/system_update]
+    
+    SetNotify1 --> Formatter[Output Formatter: Round confidence, check nulls]
+    SetNotify2 --> Formatter
+    SetNotify3 --> Formatter
+    SetNotify4 --> Formatter
+    SetNotify5 --> Formatter
+    SetMute1 --> Formatter
+    SetMute2 --> Formatter
+    SetMute3 --> Formatter
+    SetDigest1 --> Formatter
+    SetDigest2 --> Formatter
+    OutputLLM --> Formatter
+    
+    Formatter --> Save([Write to output.csv])
 ```
 
 ---
 
-## What You Need to Build
+## 2. Detailed Component Breakdown
 
-For every row in `dataset/messages.csv`, produce one row in `output.csv` with:
+* **DataLoader (`src/data_loader.py`)**: Loads CSV files, normalises IDs, parses timestamps, and performs sanity and media audits.
+* **MultimodalExtractor (`src/multimodal.py`)**: Performs OCR (pytesseract) on images and transcribes audio (whisper) with local JSON caching.
+* **MessageRetriever (`src/retriever.py`)**: Matches user message history via semantic embeddings (cosine similarity) or falls back to TF-IDF.
+* **MessageRouter (`src/router.py`)**: Employs Gemini structured output via Pydantic model (`LLMRoutingDecision`) with a heuristics fallback parser.
 
-| Column | Meaning |
-|---|---|
-| `message_id` | Incoming message ID |
-| `action` | One of `notify`, `digest`, or `mute` |
-| `message_type` | Best-fit message category |
-| `reason` | Short human-readable explanation |
-| `confidence` | Number from `0` to `1` |
-| `evidence_message_ids` | Historical message IDs used as evidence; write `none` if there is no useful evidence |
+### Core Routing Decision Matrix
 
-Your system should make personalized decisions using the provided message, user, group, business, media, and historical interaction data.
-For image and voice-note messages, `images.csv` and `voice_notes.csv` only provide file paths; your system should inspect the media files themselves.
-
----
-
-## Suggested Workflow
-
-1. Inspect `dataset/sample_messages.csv` to understand the expected output format.
-2. Load `dataset/messages.csv` and all relevant context files.
-3. Build your routing system using any approach: LLMs, retrieval, rules, classifiers, agents, or hybrids.
-4. Write predictions to `output.csv`.
-5. Evaluate your approach on the solved sample rows before submitting.
-
-You may use any language or runtime. Python, JavaScript, and TypeScript are all reasonable choices.
+| Scenario / Pattern | Action | Message Type | Evidence | Confidence | Description |
+|---|---|---|---|---|---|
+| OTP / Verification Codes | `notify` | `otp` | `none` | `0.95` | Critical codes required for user login. |
+| Security Alerts | `notify` | `security_alert` | `none` | `0.90` | Alerts about password changes or logins. |
+| Direct Chats | `notify` | `personal_direct` | RAG match | `0.80` | Direct conversation between two users. |
+| @Mention in Group Chat | `notify` | `group_mention` | `none` | `0.90` | Explicit direct mention inside group chat. |
+| Similar to Muted/Reported | `mute` | `spam` | Msg ID | `0.85-0.95` | Message is similar to user-reported spam. |
+| Promotions (Opted-out) | `mute` | `marketing` | `none` | `0.90` | Marketing from businesses when opted-out. |
+| Muted Group Chat | `mute` | `group_chat` | `none` | `0.85` | Chat from a muted group without mention. |
+| Normal Group Chat | `digest` | `group_chat` | `none` | `0.75` | Standard group messaging to batch. |
+| Event Reminders | `digest` | `event_reminder` | `none` | `0.80` | Reminders, deadline updates, scheduling. |
 
 ---
 
-## Requirements
+## 3. File & Output Specifications
 
-Your solution must:
+Input and history datasets are in the `dataset/` folder. Please refer to [`problem_statement.md`](./problem_statement.md) for full descriptions.
 
-- be runnable from the terminal
-- read the provided files from `dataset/`
-- produce a valid `output.csv`
-- include one prediction for every `message_id` in `dataset/messages.csv`
-- not use organizer-only files or hardcoded labels
-
-If you use API keys or secrets, read them from environment variables. Never hardcode secrets in the repo.
+### Output Format (`dataset/output.csv`)
+The final predictions file must contain:
+* Exactly one row per entry in `dataset/messages.csv`.
+* Columns: `message_id`, `action`, `message_type`, `reason`, `confidence`, `evidence_message_ids`.
 
 ---
 
-## Evaluation
+## 4. Setup Guide
 
-Your `output.csv` will be compared against hidden ground-truth labels.
+### 1. Install System Prerequisites
+Install system requirements for multimodal decoding:
+* **Tesseract OCR**: macOS `brew install tesseract` \| Linux `sudo apt-get install tesseract-ocr`
+* **FFmpeg**: macOS `brew install ffmpeg` \| Linux `sudo apt-get install ffmpeg`
 
-The scoring will consider:
+### 2. Installation
+Set up a virtual environment and install dependencies:
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+```
 
-- correctness of `action`
-- correctness of `message_type`
-- usefulness and consistency of `reason`
-- whether `evidence_message_ids` point to relevant historical messages
-- reasonable confidence calibration
-
-Strong systems will combine retrieval, structured metadata, behavioral history, safety checks, OCR/ASR handling, and contextual reasoning.
-
----
-
-## Chat Transcript Logging
-
-This repo includes an [`AGENTS.md`](./AGENTS.md) file for AI coding tools. It asks compatible tools to append conversation summaries to:
-
-| Platform | Path |
-|---|---|
-| macOS / Linux | `$HOME/hackerrank_orchestrate_august26/log.txt` |
-| Windows | `%USERPROFILE%\hackerrank_orchestrate_august26\log.txt` |
-
-Upload this log as your chat transcript at submission time. Do not paste secrets into the chat.
+### 3. API Keys
+Add your API key to a `.env` file:
+```env
+GEMINI_API_KEY=your_gemini_api_key_here
+```
+> [!NOTE]
+> If no key is set, the system falls back to the local TF-IDF retriever and regex heuristic rules.
 
 ---
 
-## Submission
+## 5. Execution & Validation
 
-Submit the following files as instructed by HackerRank:
+### Run Pipeline
+Enriches inputs, queries RAG context, performs routing, and writes to `dataset/output.csv`:
+```bash
+python3 code/main.py
+```
 
-1. **Code zip**: full runnable solution, prompts/configs, README, and any evaluation files.
-2. **Predictions CSV**: final `output.csv` for all rows in `dataset/messages.csv`.
-3. **Chat transcript**: the `log.txt` described above.
+### Run Validator
+Audits predictions file structure, alignment, limits, and categories:
+```bash
+python3 evaluate.py
+```
 
-Before submitting, confirm:
+# End of Multimodal Message Notification Router Documentation
 
-- `output.csv` has one row per row in `dataset/messages.csv`.
-- `output.csv` has the exact required columns in the exact required order.
-- Your runnable code and setup instructions are included in `code.zip`.
